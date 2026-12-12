@@ -304,6 +304,50 @@ const predictionSchemaReady = dbPool
         })
     : Promise.resolve();
 
+// Automatic learning data foundation: provider fixtures are archived independently of app users.
+const learningDataSchemaReady = dbPool
+    ? dbPool.query(`
+        CREATE TABLE IF NOT EXISTS learning_fixtures (
+            match_external_id TEXT PRIMARY KEY,
+            competition_id INTEGER,
+            competition_name VARCHAR(160),
+            home_team VARCHAR(160) NOT NULL,
+            away_team VARCHAR(160) NOT NULL,
+            kickoff_at TIMESTAMPTZ,
+            match_status VARCHAR(40) NOT NULL,
+            home_score INTEGER,
+            away_score INTEGER,
+            provider_updated_at TIMESTAMPTZ,
+            raw_provider_data JSONB NOT NULL,
+            first_collected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_collected_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    `).then(() => dbPool.query(`
+        CREATE INDEX IF NOT EXISTS idx_learning_fixtures_kickoff
+        ON learning_fixtures (kickoff_at)
+    `)).then(() => dbPool.query(`
+        CREATE INDEX IF NOT EXISTS idx_learning_fixtures_status
+        ON learning_fixtures (match_status, kickoff_at)
+    `)).then(() => dbPool.query(`
+        CREATE TABLE IF NOT EXISTS learning_engine_runs (
+            id BIGSERIAL PRIMARY KEY,
+            run_type VARCHAR(40) NOT NULL,
+            run_status VARCHAR(20) NOT NULL,
+            fixtures_received INTEGER NOT NULL DEFAULT 0,
+            fixtures_inserted_or_updated INTEGER NOT NULL DEFAULT 0,
+            provider_from DATE,
+            provider_to DATE,
+            message VARCHAR(1000),
+            started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            completed_at TIMESTAMPTZ
+        )
+    `))
+        .catch(error => {
+            console.error("Learning data schema setup failed:", error.message);
+            throw error;
+        })
+    : Promise.resolve();
+
 // Recommendation testing records candidate settings and compares candidate predictions with the
 // existing approach on the exact same completed fixtures. Approval is tracked separately from
 // runtime application: this API cannot change the Android prediction engine by itself.
@@ -4591,10 +4635,149 @@ app.post("/api/ai/analyze", async (req, res) => {
     }
 });
 
+// Phase 1 automatic learning collector. It archives provider fixtures and results;
+// it does not generate predictions or alter the live model.
+let learningCollectorRunning = false;
+let lastLearningCollectionAt = null;
+async function collectLearningFixtures(runType = "scheduled") {
+    if (!dbPool || !API_TOKEN) return { status: "unavailable", message: "Database or football provider is not configured." };
+    if (learningCollectorRunning) return { status: "already_running" };
+    learningCollectorRunning = true;
+    const startedAt = new Date();
+    let runId = null;
+    try {
+        await learningDataSchemaReady;
+        const today = new Date();
+        const from = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
+        from.setUTCDate(from.getUTCDate() - 3);
+        const to = new Date(from);
+        to.setUTCDate(to.getUTCDate() + 10);
+        const dateFrom = from.toISOString().slice(0, 10);
+        const dateTo = to.toISOString().slice(0, 10);
+        const run = await dbPool.query(
+            `INSERT INTO learning_engine_runs (run_type, run_status, provider_from, provider_to, message)
+             VALUES ($1, 'running', $2, $3, 'Collecting fixtures from Football-Data.org.')
+             RETURNING id`,
+            [runType, dateFrom, dateTo]
+        );
+        runId = run.rows[0].id;
+        const response = await fetch(
+            "https://api.football-data.org/v4/matches?" + new URLSearchParams({ dateFrom, dateTo }).toString(),
+            { headers: { "X-Auth-Token": API_TOKEN }, signal: AbortSignal.timeout(15000) }
+        );
+        const responseText = await response.text();
+        let payload;
+        try { payload = JSON.parse(responseText); }
+        catch (_) { throw new Error("Football provider returned non-JSON (HTTP " + response.status + ")."); }
+        if (!response.ok) {
+            const error = new Error(payload.message || "Football provider request failed (HTTP " + response.status + ").");
+            error.status = response.status;
+            throw error;
+        }
+        const fixtures = Array.isArray(payload.matches) ? payload.matches : [];
+        let changed = 0;
+        for (const match of fixtures) {
+            if (!match || match.id == null || !match.homeTeam || !match.awayTeam) continue;
+            const score = match.score && match.score.fullTime ? match.score.fullTime : {};
+            const homeScore = Number.isInteger(score.home) ? score.home : null;
+            const awayScore = Number.isInteger(score.away) ? score.away : null;
+            const competitionId = match.competition && Number.isInteger(match.competition.id) ? match.competition.id : null;
+            const competitionName = String(match.competition && match.competition.name || "Unknown").slice(0, 160);
+            const result = await dbPool.query(
+                `INSERT INTO learning_fixtures (
+                    match_external_id, competition_id, competition_name, home_team, away_team,
+                    kickoff_at, match_status, home_score, away_score, provider_updated_at,
+                    raw_provider_data, last_collected_at
+                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,NOW())
+                 ON CONFLICT (match_external_id) DO UPDATE SET
+                    competition_id = EXCLUDED.competition_id,
+                    competition_name = EXCLUDED.competition_name,
+                    home_team = EXCLUDED.home_team,
+                    away_team = EXCLUDED.away_team,
+                    kickoff_at = EXCLUDED.kickoff_at,
+                    match_status = EXCLUDED.match_status,
+                    home_score = COALESCE(EXCLUDED.home_score, learning_fixtures.home_score),
+                    away_score = COALESCE(EXCLUDED.away_score, learning_fixtures.away_score),
+                    provider_updated_at = EXCLUDED.provider_updated_at,
+                    raw_provider_data = EXCLUDED.raw_provider_data,
+                    last_collected_at = NOW()`,
+                [
+                    String(match.id), competitionId, competitionName,
+                    String(match.homeTeam.name || "Unknown").slice(0, 160),
+                    String(match.awayTeam.name || "Unknown").slice(0, 160),
+                    match.utcDate || null, String(match.status || "UNKNOWN").slice(0, 40),
+                    homeScore, awayScore, match.lastUpdated || null, JSON.stringify(match)
+                ]
+            );
+            if (result.rowCount) changed += 1;
+        }
+        await dbPool.query(
+            `UPDATE learning_engine_runs
+             SET run_status = 'success', fixtures_received = $1,
+                 fixtures_inserted_or_updated = $2,
+                 message = $3, completed_at = NOW()
+             WHERE id = $4`,
+            [fixtures.length, changed, "Fixture and available result archive updated.", runId]
+        );
+        lastLearningCollectionAt = new Date().toISOString();
+        void logSystemEvent("learning_fixture_collection", "success", "Automatic learning fixture collection completed.", {
+            runId, fixturesReceived: fixtures.length, fixturesStored: changed, dateFrom, dateTo
+        });
+        return { status: "success", runId, fixturesReceived: fixtures.length, fixturesStored: changed, dateFrom, dateTo };
+    } catch (error) {
+        if (runId != null) {
+            await dbPool.query(
+                "UPDATE learning_engine_runs SET run_status = 'failed', message = $1, completed_at = NOW() WHERE id = $2",
+                [String(error.message || "Collection failed").slice(0, 1000), runId]
+            ).catch(() => {});
+        }
+        console.error("Automatic learning fixture collection failed:", error.message);
+        void logSystemEvent("learning_fixture_collection_failed", "error", "Automatic learning fixture collection failed.", { error: error.message });
+        return { status: "failed", message: error.message };
+    } finally {
+        learningCollectorRunning = false;
+    }
+}
+
+app.get("/api/owner/learning/status", requireOwner, async (req, res) => {
+    if (!dbPool) return res.status(503).json({ error: "Database is not configured." });
+    try {
+        await learningDataSchemaReady;
+        const [counts, latest, recent] = await Promise.all([
+            dbPool.query(`SELECT COUNT(*)::int AS total_fixtures,
+                COUNT(*) FILTER (WHERE match_status = 'FINISHED')::int AS finished_fixtures,
+                COUNT(*) FILTER (WHERE kickoff_at >= NOW() AND match_status IN ('SCHEDULED','TIMED'))::int AS upcoming_fixtures
+                FROM learning_fixtures`),
+            dbPool.query("SELECT id, run_type, run_status, fixtures_received, fixtures_inserted_or_updated, message, started_at, completed_at FROM learning_engine_runs ORDER BY id DESC LIMIT 1"),
+            dbPool.query("SELECT id, run_type, run_status, fixtures_received, fixtures_inserted_or_updated, message, started_at, completed_at FROM learning_engine_runs ORDER BY id DESC LIMIT 10")
+        ]);
+        return res.json({
+            phase: "fixture_collection",
+            predictionGenerationEnabled: false,
+            modelTrainingEnabled: false,
+            scheduler: "Runs at API startup and every 6 hours while the Render service process is awake.",
+            lastCollectionAt: lastLearningCollectionAt,
+            counts: counts.rows[0],
+            latestRun: latest.rows[0] || null,
+            recentRuns: recent.rows
+        });
+    } catch (error) {
+        console.error("Learning status request failed:", error.message);
+        return res.status(503).json({ error: "Unable to load learning engine status." });
+    }
+});
+
+app.post("/api/owner/learning/collect", requireOwner, async (req, res) => {
+    const result = await collectLearningFixtures("owner_manual");
+    return res.status(result.status === "success" ? 200 : result.status === "already_running" ? 202 : 503).json(result);
+});
+
 app.listen(PORT, "0.0.0.0", () => {
 console.log("Football Genie API is running on port " + PORT);
     void logSystemEvent("api_started", "success", "Football Genie API started successfully.", { port: PORT });
     if (dbPool) {
+        setTimeout(() => { void collectLearningFixtures("startup"); }, 15000).unref();
+        setInterval(() => { void collectLearningFixtures("scheduled"); }, 6 * 60 * 60 * 1000).unref();
         dbPool.query("SELECT 1")
             .then(() => {
                 console.log("Neon PostgreSQL connection verified.");
