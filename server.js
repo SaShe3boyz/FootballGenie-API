@@ -4747,6 +4747,107 @@ async function collectLearningFixtures(runType = "scheduled") {
     }
 }
 
+// Historical backfill: one 30-day window per owner request. The cursor is recovered
+// from successful/failed run records so progress survives Render restarts.
+async function backfillLearningHistory() {
+    if (!dbPool || !API_TOKEN) return { status: "unavailable", message: "Database or football provider is not configured." };
+    if (learningCollectorRunning) return { status: "already_running" };
+    learningCollectorRunning = true;
+    let runId = null;
+    let dateFrom = null;
+    let dateTo = null;
+    try {
+        await learningDataSchemaReady;
+        const cursorResult = await dbPool.query(
+            "SELECT provider_to FROM learning_engine_runs WHERE run_type = 'historical_backfill' AND run_status = 'success' ORDER BY id DESC LIMIT 1"
+        );
+        if (cursorResult.rows.length) {
+            const next = new Date(cursorResult.rows[0].provider_to + "T00:00:00Z");
+            next.setUTCDate(next.getUTCDate() + 1);
+            dateFrom = next.toISOString().slice(0, 10);
+        } else {
+            const start = new Date();
+            start.setUTCDate(start.getUTCDate() - 365);
+            dateFrom = start.toISOString().slice(0, 10);
+        }
+        const end = new Date(dateFrom + "T00:00:00Z");
+        end.setUTCDate(end.getUTCDate() + 29);
+        const today = new Date();
+        if (end > today) end.setTime(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
+        dateTo = end.toISOString().slice(0, 10);
+        if (dateFrom > dateTo) return { status: "complete", message: "The one-year historical backfill window has been covered." };
+
+        const run = await dbPool.query(
+            `INSERT INTO learning_engine_runs (run_type, run_status, provider_from, provider_to, message)
+             VALUES ('historical_backfill', 'running', $1, $2, 'Collecting one historical 30-day window.')
+             RETURNING id`,
+            [dateFrom, dateTo]
+        );
+        runId = run.rows[0].id;
+        const response = await fetch(
+            "https://api.football-data.org/v4/matches?" + new URLSearchParams({ dateFrom, dateTo }).toString(),
+            { headers: { "X-Auth-Token": API_TOKEN }, signal: AbortSignal.timeout(20000) }
+        );
+        const responseText = await response.text();
+        let payload;
+        try { payload = JSON.parse(responseText); }
+        catch (_) { throw new Error("Football provider returned non-JSON (HTTP " + response.status + ")."); }
+        if (!response.ok) throw new Error(payload.message || "Football provider request failed (HTTP " + response.status + ").");
+        const fixtures = Array.isArray(payload.matches) ? payload.matches : [];
+        let stored = 0;
+        for (const match of fixtures) {
+            if (!match || match.id == null || !match.homeTeam || !match.awayTeam) continue;
+            const score = match.score && match.score.fullTime ? match.score.fullTime : {};
+            const competitionId = match.competition && Number.isInteger(match.competition.id) ? match.competition.id : null;
+            const result = await dbPool.query(
+                `INSERT INTO learning_fixtures (
+                    match_external_id, competition_id, competition_name, home_team, away_team,
+                    kickoff_at, match_status, home_score, away_score, provider_updated_at,
+                    raw_provider_data, last_collected_at
+                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,NOW())
+                 ON CONFLICT (match_external_id) DO UPDATE SET
+                    competition_id = EXCLUDED.competition_id,
+                    competition_name = EXCLUDED.competition_name,
+                    home_team = EXCLUDED.home_team,
+                    away_team = EXCLUDED.away_team,
+                    kickoff_at = EXCLUDED.kickoff_at,
+                    match_status = EXCLUDED.match_status,
+                    home_score = COALESCE(EXCLUDED.home_score, learning_fixtures.home_score),
+                    away_score = COALESCE(EXCLUDED.away_score, learning_fixtures.away_score),
+                    provider_updated_at = EXCLUDED.provider_updated_at,
+                    raw_provider_data = EXCLUDED.raw_provider_data,
+                    last_collected_at = NOW()`,
+                [
+                    String(match.id), competitionId,
+                    String(match.competition && match.competition.name || "Unknown").slice(0,160),
+                    String(match.homeTeam.name || "Unknown").slice(0,160),
+                    String(match.awayTeam.name || "Unknown").slice(0,160),
+                    match.utcDate || null, String(match.status || "UNKNOWN").slice(0,40),
+                    Number.isInteger(score.home) ? score.home : null,
+                    Number.isInteger(score.away) ? score.away : null,
+                    match.lastUpdated || null, JSON.stringify(match)
+                ]
+            );
+            if (result.rowCount) stored++;
+        }
+        await dbPool.query(
+            "UPDATE learning_engine_runs SET run_status='success', fixtures_received=$1, fixtures_inserted_or_updated=$2, message=$3, completed_at=NOW() WHERE id=$4",
+            [fixtures.length, stored, "Historical window archived. An empty window is still recorded as covered by the provider response.", runId]
+        );
+        void logSystemEvent("learning_historical_backfill", "success", "Historical learning-data window collected.", { dateFrom, dateTo, fixturesReceived: fixtures.length, fixturesStored: stored });
+        return { status: "success", dateFrom, dateTo, fixturesReceived: fixtures.length, fixturesStored: stored, nextStep: "Run the next historical window when ready." };
+    } catch (error) {
+        if (runId != null) await dbPool.query(
+            "UPDATE learning_engine_runs SET run_status='failed', message=$1, completed_at=NOW() WHERE id=$2",
+            [String(error.message || "Backfill failed").slice(0,1000), runId]
+        ).catch(() => {});
+        void logSystemEvent("learning_historical_backfill_failed", "error", "Historical backfill window failed.", { dateFrom, dateTo, error: error.message });
+        return { status: "failed", dateFrom, dateTo, message: error.message };
+    } finally {
+        learningCollectorRunning = false;
+    }
+}
+
 // Review completed predictions as a training/evaluation dataset. This measures model
 // behaviour only; it does not alter the live prediction engine.
 async function runLearningModelReview() {
@@ -4855,6 +4956,10 @@ app.get("/api/owner/learning/status", requireOwner, async (req, res) => {
             counts: counts.rows[0],
             latestRun: latest.rows[0] || null,
             recentRuns: recent.rows,
+            historicalBackfill: {
+                lastSuccessfulWindow: (await dbPool.query("SELECT provider_from, provider_to, fixtures_received, fixtures_inserted_or_updated FROM learning_engine_runs WHERE run_type='historical_backfill' AND run_status='success' ORDER BY id DESC LIMIT 1")).rows[0] || null,
+                nextAction: "POST /api/owner/learning/backfill collects the next 30-day window."
+            },
             latestModelReview: modelReview.rows[0] || null
         });
     } catch (error) {
@@ -4876,6 +4981,11 @@ app.post("/api/owner/learning/review", requireOwner, async (req, res) => {
 app.post("/api/owner/learning/collect", requireOwner, async (req, res) => {
     const result = await collectLearningFixtures("owner_manual");
     return res.status(result.status === "success" ? 200 : result.status === "already_running" ? 202 : 503).json(result);
+});
+
+app.post("/api/owner/learning/backfill", requireOwner, async (req, res) => {
+    const result = await backfillLearningHistory();
+    return res.status(result.status === "success" ? 200 : result.status === "already_running" ? 202 : result.status === "complete" ? 200 : 503).json(result);
 });
 
 app.listen(PORT, "0.0.0.0", () => {
