@@ -341,7 +341,7 @@ const learningDataSchemaReady = dbPool
             started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             completed_at TIMESTAMPTZ
         )
-    `).then(() => dbPool.query(`
+    `)).then(() => dbPool.query(`
         CREATE TABLE IF NOT EXISTS learning_model_reviews (
             id BIGSERIAL PRIMARY KEY,
             sample_size INTEGER NOT NULL,
