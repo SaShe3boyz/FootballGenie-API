@@ -139,6 +139,24 @@ button{background:#087eaa;border:0;font-weight:700;margin-top:12px;cursor:pointe
 <div><div class="muted">Pending predictions</div><div id="pendingPredictions" class="metric">—</div></div>
 <div><div class="muted">Evaluated predictions</div><div id="evaluatedPredictions" class="metric">—</div></div>
 </div><p id="checked" class="muted"></p><button id="refresh">Refresh dashboard</button><button id="logout" style="background:#42546a">Sign out</button></section>
+<section class="panel" id="learningPanel">
+<h2>Automatic Learning & Historical Data</h2>
+<p class="muted">This archive collects fixtures and published results separately from live app predictions. Historical collection does not create predictions or change the live model.</p>
+<div class="grid">
+<div><div class="muted">Archived fixtures</div><div id="learningTotal" class="metric">—</div></div>
+<div><div class="muted">Finished fixtures</div><div id="learningFinished" class="metric">—</div></div>
+<div><div class="muted">Upcoming fixtures</div><div id="learningUpcoming" class="metric">—</div></div>
+<div><div class="muted">Latest model review sample</div><div id="learningReviewSample" class="metric">—</div></div>
+</div>
+<p id="learningStatus" class="muted">Connect to load learning status.</p>
+<div id="learningBackfillInfo" class="item muted">Historical backfill progress will appear here.</div>
+<button id="learningRefresh">Refresh learning status</button>
+<button id="learningCollect">Collect recent fixtures and results</button>
+<button id="learningBackfill">Collect next 30 days of historical data</button>
+<button id="learningReview">Review saved prediction performance</button>
+<p class="muted">Historical collection works one 30-day window at a time. Repeat the backfill action to request the next window. Availability depends on the football data provider's competition and history coverage.</p>
+<div id="learningRuns" class="muted">No learning runs loaded.</div>
+</section>
 <section class="panel"><h2>Create owner notification</h2><label for="ntitle">Title</label><input id="ntitle" maxlength="160" placeholder="Notification title">
 <label for="nmessage">Message</label><textarea id="nmessage" maxlength="4000" rows="3" placeholder="Write a note for the owner"></textarea>
 <label for="ntype">Type</label><select id="ntype"><option value="info">Information</option><option value="success">Success</option><option value="warning">Warning</option><option value="error">Error</option></select>
@@ -178,7 +196,43 @@ $("token").value=token;
 function safeText(value){return String(value==null?"":value)}
 async function api(path,options={}){const headers=Object.assign({"Authorization":"Bearer "+token},options.headers||{});if(options.body)headers["Content-Type"]="application/json";const response=await fetch(path,Object.assign({},options,{headers}));const data=await response.json().catch(()=>({error:"Server returned an unreadable response."}));if(!response.ok)throw new Error(data.error||("Request failed ("+response.status+")"));return data}
 function listInto(id,items,fields){const box=$(id);box.replaceChildren();if(!items.length){box.textContent="No records yet.";return}for(const item of items){const div=document.createElement("div");div.className="item";for(const [key,label] of fields){const line=document.createElement("div");line.textContent=label+": "+safeText(item[key]);div.appendChild(line)}box.appendChild(div)}}
-async function refresh(){ $("notice").textContent="Loading secure owner data…";try{const [summary,notes,events,predictionData]=await Promise.all([api("/api/owner/dashboard"),api("/api/owner/notifications"),api("/api/owner/events"),api("/api/owner/predictions")]);$("api").textContent=summary.api;$("db").textContent=summary.database;$("runs").textContent=summary.metrics.total_validation_runs;$("unread").textContent=summary.metrics.unread_notifications;$("eventsCount").textContent=summary.metrics.total_events;$("totalPredictions").textContent=summary.metrics.total_predictions;$("pendingPredictions").textContent=summary.metrics.pending_predictions;$("evaluatedPredictions").textContent=summary.metrics.evaluated_predictions;$("checked").textContent="Checked: "+new Date(summary.checkedAt).toLocaleString();listInto("notifications",notes.notifications,[["title","Title"],["message","Message"],["notification_type","Type"],["created_at","Created"]]);listInto("eventList",events.events,[["event_type","Event"],["severity","Severity"],["message","Message"],["created_at","Created"]]);listInto("predictionList",predictionData.predictions,[["home_team","Home team"],["away_team","Away team"],["competition","Competition"],["kickoff_at","Kickoff"],["predicted_home_goals","Predicted home goals"],["predicted_away_goals","Predicted away goals"],["home_win_probability","Home win %"],["draw_probability","Draw %"],["away_win_probability","Away win %"],["over_25_probability","Over 2.5 %"],["under_25_probability","Under 2.5 %"],["btts_probability","BTTS %"],["prediction_status","Status"],["actual_home_goals","Actual home goals"],["actual_away_goals","Actual away goals"],["created_at","Saved at"]]);$("dashboard").style.display="block";$("notice").className="muted ok";$("notice").textContent="Owner access verified. Prediction history loaded.";loadRecommendationTests(); }catch(e){$("notice").className="muted error";$("notice").textContent=e.message;$("dashboard").style.display="none";}}
+async function refresh(){ $("notice").textContent="Loading secure owner data…";try{const [summary,notes,events,predictionData]=await Promise.all([api("/api/owner/dashboard"),api("/api/owner/notifications"),api("/api/owner/events"),api("/api/owner/predictions")]);$("api").textContent=summary.api;$("db").textContent=summary.database;$("runs").textContent=summary.metrics.total_validation_runs;$("unread").textContent=summary.metrics.unread_notifications;$("eventsCount").textContent=summary.metrics.total_events;$("totalPredictions").textContent=summary.metrics.total_predictions;$("pendingPredictions").textContent=summary.metrics.pending_predictions;$("evaluatedPredictions").textContent=summary.metrics.evaluated_predictions;$("checked").textContent="Checked: "+new Date(summary.checkedAt).toLocaleString();listInto("notifications",notes.notifications,[["title","Title"],["message","Message"],["notification_type","Type"],["created_at","Created"]]);listInto("eventList",events.events,[["event_type","Event"],["severity","Severity"],["message","Message"],["created_at","Created"]]);listInto("predictionList",predictionData.predictions,[["home_team","Home team"],["away_team","Away team"],["competition","Competition"],["kickoff_at","Kickoff"],["predicted_home_goals","Predicted home goals"],["predicted_away_goals","Predicted away goals"],["home_win_probability","Home win %"],["draw_probability","Draw %"],["away_win_probability","Away win %"],["over_25_probability","Over 2.5 %"],["under_25_probability","Under 2.5 %"],["btts_probability","BTTS %"],["prediction_status","Status"],["actual_home_goals","Actual home goals"],["actual_away_goals","Actual away goals"],["created_at","Saved at"]]);$("dashboard").style.display="block";$("notice").className="muted ok";$("notice").textContent="Owner access verified. Prediction history loaded.";loadRecommendationTests();loadLearningStatus(); }catch(e){$("notice").className="muted error";$("notice").textContent=e.message;$("dashboard").style.display="none";}}
+async function loadLearningStatus(){
+ try{
+  const data=await api("/api/owner/learning/status");
+  const counts=data.counts||{};
+  $("learningTotal").textContent=counts.total_fixtures==null?"0":counts.total_fixtures;
+  $("learningFinished").textContent=counts.finished_fixtures==null?"0":counts.finished_fixtures;
+  $("learningUpcoming").textContent=counts.upcoming_fixtures==null?"0":counts.upcoming_fixtures;
+  const review=data.latestModelReview;
+  $("learningReviewSample").textContent=review&&review.sample_size!=null?review.sample_size:"0";
+  $("learningStatus").className="muted ok";
+  $("learningStatus").textContent="Learning archive connected. Prediction generation: "+(data.predictionGenerationEnabled?"enabled":"not enabled")+". Automatic model training: "+(data.modelTrainingEnabled?"enabled":"not enabled")+". "+(data.scheduler||"");
+  const backfill=data.historicalBackfill&&data.historicalBackfill.lastSuccessfulWindow;
+  $("learningBackfillInfo").textContent=backfill
+   ?"Last successful historical window: "+backfill.provider_from+" to "+backfill.provider_to+" • Fixtures received: "+backfill.fixtures_received+" • Stored/updated: "+backfill.fixtures_inserted_or_updated+"."
+   :"No successful historical window recorded yet. Start with the next 30-day window.";
+  const runs=$("learningRuns");runs.replaceChildren();
+  const recent=Array.isArray(data.recentRuns)?data.recentRuns:[];
+  if(!recent.length){runs.textContent="No learning runs recorded yet."}
+  else{recent.forEach(function(run){const item=document.createElement("div");item.className="item";item.textContent=run.run_type+" • "+run.run_status+" • Received: "+(run.fixtures_received==null?"—":run.fixtures_received)+" • Stored/updated: "+(run.fixtures_inserted_or_updated==null?"—":run.fixtures_inserted_or_updated)+" • "+(run.message||"");runs.appendChild(item)})}
+ }catch(error){$("learningStatus").className="muted error";$("learningStatus").textContent="Could not load learning status: "+error.message}
+}
+async function runLearningAction(path,buttonId,successText){
+ const button=$(buttonId);button.disabled=true;
+ $("learningStatus").className="muted";$("learningStatus").textContent="Working… please wait.";
+ try{
+  const result=await api(path,{method:"POST",body:"{}"});
+  $("learningStatus").className=result.status==="success"||result.status==="complete"?"muted ok":"muted";
+  $("learningStatus").textContent=successText+" "+(result.message||"")+(result.dateFrom?" Window: "+result.dateFrom+" to "+result.dateTo+".":"")+(result.fixturesReceived!=null?" Fixtures received: "+result.fixturesReceived+". Stored/updated: "+(result.fixturesStored==null?"—":result.fixturesStored)+".":"");
+  await loadLearningStatus();
+ }catch(error){$("learningStatus").className="muted error";$("learningStatus").textContent=error.message}
+ finally{button.disabled=false}
+}
+$("learningRefresh").addEventListener("click",loadLearningStatus);
+$("learningCollect").addEventListener("click",()=>runLearningAction("/api/owner/learning/collect","learningCollect","Recent fixture collection finished."));
+$("learningBackfill").addEventListener("click",()=>runLearningAction("/api/owner/learning/backfill","learningBackfill","Historical backfill request finished."));
+$("learningReview").addEventListener("click",()=>runLearningAction("/api/owner/learning/review","learningReview","Prediction performance review finished."));
 $("connect").addEventListener("click",()=>{token=$("token").value.trim();if(!token){$("notice").textContent="Enter your owner key.";return}sessionStorage.setItem("fg_owner_token",token);refresh()});
 $("refresh").addEventListener("click",refresh);
 $("logout").addEventListener("click",()=>{sessionStorage.removeItem("fg_owner_token");token="";$("token").value="";$("dashboard").style.display="none";$("notice").textContent="Signed out."});
