@@ -341,6 +341,13 @@ const learningDataSchemaReady = dbPool
             started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             completed_at TIMESTAMPTZ
         )
+    `).then(() => dbPool.query(`
+        CREATE TABLE IF NOT EXISTS learning_model_reviews (
+            id BIGSERIAL PRIMARY KEY,
+            sample_size INTEGER NOT NULL,
+            metrics JSONB NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
     `))
         .catch(error => {
             console.error("Learning data schema setup failed:", error.message);
@@ -4739,17 +4746,104 @@ async function collectLearningFixtures(runType = "scheduled") {
     }
 }
 
+// Review completed predictions as a training/evaluation dataset. This measures model
+// behaviour only; it does not alter the live prediction engine.
+async function runLearningModelReview() {
+    if (!dbPool) return { status: "unavailable" };
+    await learningDataSchemaReady;
+    const result = await dbPool.query(`
+        SELECT predicted_home_xg, predicted_away_xg,
+               home_win_probability, draw_probability, away_win_probability,
+               over_25_probability, btts_probability,
+               actual_home_goals, actual_away_goals
+        FROM prediction_history
+        WHERE actual_home_goals IS NOT NULL
+          AND actual_away_goals IS NOT NULL
+          AND prediction_status = 'evaluated'
+        ORDER BY evaluated_at DESC NULLS LAST, id DESC
+        LIMIT 5000
+    `);
+    const rows = result.rows;
+    const n = rows.length;
+    if (!n) return { status: "insufficient_data", sampleSize: 0 };
+    let outcomeCorrect = 0, overCorrect = 0, bttsCorrect = 0;
+    let outcomeBrier = 0, overBrier = 0, bttsBrier = 0;
+    let homeXgError = 0, awayXgError = 0, homeXgCount = 0, awayXgCount = 0;
+    let scoredOutcome = 0, scoredOver = 0, scoredBtts = 0;
+    const confidenceBuckets = {};
+    for (const row of rows) {
+        const hg = Number(row.actual_home_goals), ag = Number(row.actual_away_goals);
+        const actualOutcome = hg > ag ? 0 : hg === ag ? 1 : 2;
+        const probs = [row.home_win_probability, row.draw_probability, row.away_win_probability].map(v => v == null ? null : Number(v) / 100);
+        if (probs.every(v => v != null && Number.isFinite(v))) {
+            const sum = probs.reduce((a,b)=>a+b,0);
+            if (sum > 0) {
+                const normalized = probs.map(v=>v/sum);
+                const predictedOutcome = normalized.indexOf(Math.max(...normalized));
+                const correct = predictedOutcome === actualOutcome;
+                if (correct) outcomeCorrect++;
+                scoredOutcome++;
+                outcomeBrier += normalized.reduce((total,p,i)=>total+Math.pow(p-(i===actualOutcome?1:0),2),0);
+                const confidence = Math.max(...normalized) * 100;
+                const bucket = Math.min(90, Math.floor(confidence/10)*10);
+                const key = bucket + "-" + (bucket+9) + "%";
+                if (!confidenceBuckets[key]) confidenceBuckets[key]={predictions:0,correct:0,averageConfidence:0};
+                confidenceBuckets[key].predictions++;
+                confidenceBuckets[key].correct += correct ? 1 : 0;
+                confidenceBuckets[key].averageConfidence += confidence;
+            }
+        }
+        const actualOver = hg + ag > 2.5;
+        if (row.over_25_probability != null) {
+            const p=Number(row.over_25_probability)/100;
+            if (Number.isFinite(p) && p>=0 && p<=1) {
+                if ((p>=0.5)===actualOver) overCorrect++;
+                scoredOver++;
+                overBrier += Math.pow(p-(actualOver?1:0),2);
+            }
+        }
+        const actualBtts = hg>0 && ag>0;
+        if (row.btts_probability != null) {
+            const p=Number(row.btts_probability)/100;
+            if (Number.isFinite(p) && p>=0 && p<=1) {
+                if ((p>=0.5)===actualBtts) bttsCorrect++;
+                scoredBtts++;
+                bttsBrier += Math.pow(p-(actualBtts?1:0),2);
+            }
+        }
+        if(row.predicted_home_xg!=null){homeXgError+=Math.abs(Number(row.predicted_home_xg)-hg);homeXgCount++;}
+        if(row.predicted_away_xg!=null){awayXgError+=Math.abs(Number(row.predicted_away_xg)-ag);awayXgCount++;}
+    }
+    for(const bucket of Object.values(confidenceBuckets)){
+        bucket.accuracyPercent=Number((bucket.correct*100/bucket.predictions).toFixed(1));
+        bucket.averageConfidencePercent=Number((bucket.averageConfidence/bucket.predictions).toFixed(1));
+        delete bucket.averageConfidence;
+    }
+    const metrics={
+        evaluatedMatches:n,
+        outcome:{sampleSize:scoredOutcome,accuracyPercent:scoredOutcome?Number((outcomeCorrect*100/scoredOutcome).toFixed(1)):null,brierScore:scoredOutcome?Number((outcomeBrier/scoredOutcome).toFixed(4)):null},
+        over25:{sampleSize:scoredOver,accuracyPercent:scoredOver?Number((overCorrect*100/scoredOver).toFixed(1)):null,brierScore:scoredOver?Number((overBrier/scoredOver).toFixed(4)):null},
+        btts:{sampleSize:scoredBtts,accuracyPercent:scoredBtts?Number((bttsCorrect*100/scoredBtts).toFixed(1)):null,brierScore:scoredBtts?Number((bttsBrier/scoredBtts).toFixed(4)):null},
+        expectedGoals:{homeMae:homeXgCount?Number((homeXgError/homeXgCount).toFixed(3)):null,awayMae:awayXgCount?Number((awayXgError/awayXgCount).toFixed(3)):null},
+        confidenceCalibration:confidenceBuckets,
+        modelChangesApplied:false
+    };
+    await dbPool.query("INSERT INTO learning_model_reviews (sample_size, metrics) VALUES ($1,$2::jsonb)",[n,JSON.stringify(metrics)]);
+    return {status:"success",sampleSize:n,metrics};
+}
+
 app.get("/api/owner/learning/status", requireOwner, async (req, res) => {
     if (!dbPool) return res.status(503).json({ error: "Database is not configured." });
     try {
         await learningDataSchemaReady;
-        const [counts, latest, recent] = await Promise.all([
+        const [counts, latest, recent, modelReview] = await Promise.all([
             dbPool.query(`SELECT COUNT(*)::int AS total_fixtures,
                 COUNT(*) FILTER (WHERE match_status = 'FINISHED')::int AS finished_fixtures,
                 COUNT(*) FILTER (WHERE kickoff_at >= NOW() AND match_status IN ('SCHEDULED','TIMED'))::int AS upcoming_fixtures
                 FROM learning_fixtures`),
             dbPool.query("SELECT id, run_type, run_status, fixtures_received, fixtures_inserted_or_updated, message, started_at, completed_at FROM learning_engine_runs ORDER BY id DESC LIMIT 1"),
-            dbPool.query("SELECT id, run_type, run_status, fixtures_received, fixtures_inserted_or_updated, message, started_at, completed_at FROM learning_engine_runs ORDER BY id DESC LIMIT 10")
+            dbPool.query("SELECT id, run_type, run_status, fixtures_received, fixtures_inserted_or_updated, message, started_at, completed_at FROM learning_engine_runs ORDER BY id DESC LIMIT 10"),
+            dbPool.query("SELECT id, sample_size, metrics, created_at FROM learning_model_reviews ORDER BY id DESC LIMIT 1")
         ]);
         return res.json({
             phase: "fixture_collection",
@@ -4759,11 +4853,22 @@ app.get("/api/owner/learning/status", requireOwner, async (req, res) => {
             lastCollectionAt: lastLearningCollectionAt,
             counts: counts.rows[0],
             latestRun: latest.rows[0] || null,
-            recentRuns: recent.rows
+            recentRuns: recent.rows,
+            latestModelReview: modelReview.rows[0] || null
         });
     } catch (error) {
         console.error("Learning status request failed:", error.message);
         return res.status(503).json({ error: "Unable to load learning engine status." });
+    }
+});
+
+app.post("/api/owner/learning/review", requireOwner, async (req, res) => {
+    try {
+        const review = await runLearningModelReview();
+        return res.status(review.status === "success" ? 200 : 202).json(review);
+    } catch (error) {
+        console.error("Learning model review failed:", error.message);
+        return res.status(503).json({ error: "Unable to review completed predictions." });
     }
 });
 
