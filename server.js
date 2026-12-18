@@ -4726,11 +4726,12 @@ async function collectLearningFixtures(runType = "scheduled") {
              WHERE id = $4`,
             [fixtures.length, changed, "Fixture and available result archive updated.", runId]
         );
+        const modelReview = await runLearningModelReview();
         lastLearningCollectionAt = new Date().toISOString();
         void logSystemEvent("learning_fixture_collection", "success", "Automatic learning fixture collection completed.", {
             runId, fixturesReceived: fixtures.length, fixturesStored: changed, dateFrom, dateTo
         });
-        return { status: "success", runId, fixturesReceived: fixtures.length, fixturesStored: changed, dateFrom, dateTo };
+        return { status: "success", runId, fixturesReceived: fixtures.length, fixturesStored: changed, dateFrom, dateTo, modelReview };
     } catch (error) {
         if (runId != null) {
             await dbPool.query(
