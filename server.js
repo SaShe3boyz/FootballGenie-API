@@ -150,6 +150,7 @@ button{background:#087eaa;border:0;font-weight:700;margin-top:12px;cursor:pointe
 </div>
 <p id="learningStatus" class="muted">Connect to load learning status.</p>
 <div id="learningBackfillInfo" class="item muted">Historical backfill progress will appear here.</div>
+<div id="learningCoverage" class="item muted">Competition coverage will appear here.</div>
 <button id="learningRefresh">Refresh learning status</button>
 <button id="learningCollect">Collect recent fixtures and results</button>
 <button id="learningBackfill">Collect next 30 days of historical data</button>
@@ -212,6 +213,15 @@ async function loadLearningStatus(){
   $("learningBackfillInfo").textContent=backfill
    ?"Last successful historical window: "+backfill.provider_from+" to "+backfill.provider_to+" • Fixtures received: "+backfill.fixtures_received+" • Stored/updated: "+backfill.fixtures_inserted_or_updated+"."
    :"No successful historical window recorded yet. Start with the next 30-day window.";
+  const coverage=data.coverage||{};
+  const coverageBox=$("learningCoverage");coverageBox.replaceChildren();
+  const coverageTitle=document.createElement("strong");coverageTitle.textContent="Archived data coverage";coverageBox.appendChild(coverageTitle);
+  const coverageSummary=document.createElement("div");
+  coverageSummary.textContent="Date range: "+(coverage.first_match_date||"—")+" to "+(coverage.last_match_date||"—")+" • Completed with scores: "+(coverage.completed_with_scores==null?"0":coverage.completed_with_scores)+" • Teams: "+(coverage.distinct_teams==null?"0":coverage.distinct_teams)+" • Competitions: "+(coverage.competition_count==null?"0":coverage.competition_count);
+  coverageBox.appendChild(coverageSummary);
+  const competitions=Array.isArray(data.competitionCoverage)?data.competitionCoverage:[];
+  if(!competitions.length){const empty=document.createElement("div");empty.textContent="No competition coverage recorded yet.";coverageBox.appendChild(empty)}
+  else{competitions.forEach(function(item){const line=document.createElement("div");line.textContent=(item.competition_name||"Unknown competition")+" • "+item.fixture_count+" fixtures • "+item.finished_count+" finished • "+item.scored_count+" with scores";coverageBox.appendChild(line)})}
   const runs=$("learningRuns");runs.replaceChildren();
   const recent=Array.isArray(data.recentRuns)?data.recentRuns:[];
   if(!recent.length){runs.textContent="No learning runs recorded yet."}
@@ -4992,14 +5002,29 @@ app.get("/api/owner/learning/status", requireOwner, async (req, res) => {
     if (!dbPool) return res.status(503).json({ error: "Database is not configured." });
     try {
         await learningDataSchemaReady;
-        const [counts, latest, recent, modelReview] = await Promise.all([
+        const [counts, latest, recent, modelReview, coverage, competitionCoverage] = await Promise.all([
             dbPool.query(`SELECT COUNT(*)::int AS total_fixtures,
                 COUNT(*) FILTER (WHERE match_status = 'FINISHED')::int AS finished_fixtures,
                 COUNT(*) FILTER (WHERE kickoff_at >= NOW() AND match_status IN ('SCHEDULED','TIMED'))::int AS upcoming_fixtures
                 FROM learning_fixtures`),
             dbPool.query("SELECT id, run_type, run_status, fixtures_received, fixtures_inserted_or_updated, message, started_at, completed_at FROM learning_engine_runs ORDER BY id DESC LIMIT 1"),
             dbPool.query("SELECT id, run_type, run_status, fixtures_received, fixtures_inserted_or_updated, message, started_at, completed_at FROM learning_engine_runs ORDER BY id DESC LIMIT 10"),
-            dbPool.query("SELECT id, sample_size, metrics, created_at FROM learning_model_reviews ORDER BY id DESC LIMIT 1")
+            dbPool.query("SELECT id, sample_size, metrics, created_at FROM learning_model_reviews ORDER BY id DESC LIMIT 1"),
+            dbPool.query(`SELECT MIN(kickoff_at)::date AS first_match_date,
+                MAX(kickoff_at)::date AS last_match_date,
+                COUNT(*) FILTER (WHERE match_status='FINISHED' AND home_score IS NOT NULL AND away_score IS NOT NULL)::int AS completed_with_scores,
+                (SELECT COUNT(DISTINCT team_name)::int FROM (
+                    SELECT home_team AS team_name FROM learning_fixtures
+                    UNION SELECT away_team AS team_name FROM learning_fixtures
+                ) teams) AS distinct_teams,
+                COUNT(DISTINCT competition_id)::int AS competition_count
+                FROM learning_fixtures`),
+            dbPool.query(`SELECT COALESCE(competition_name,'Unknown competition') AS competition_name,
+                COUNT(*)::int AS fixture_count,
+                COUNT(*) FILTER (WHERE match_status='FINISHED')::int AS finished_count,
+                COUNT(*) FILTER (WHERE match_status='FINISHED' AND home_score IS NOT NULL AND away_score IS NOT NULL)::int AS scored_count
+                FROM learning_fixtures GROUP BY competition_id, competition_name
+                ORDER BY COUNT(*) DESC, competition_name ASC LIMIT 20`)
         ]);
         return res.json({
             phase: "fixture_collection",
@@ -5008,6 +5033,8 @@ app.get("/api/owner/learning/status", requireOwner, async (req, res) => {
             scheduler: "Runs at API startup and every 6 hours while the Render service process is awake.",
             lastCollectionAt: lastLearningCollectionAt,
             counts: counts.rows[0],
+            coverage: coverage.rows[0],
+            competitionCoverage: competitionCoverage.rows,
             latestRun: latest.rows[0] || null,
             recentRuns: recent.rows,
             historicalBackfill: {
